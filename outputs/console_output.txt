@@ -1,0 +1,235 @@
+
+==============================================================================
+STAGE 0 : PROBLEM FORMULATION
+==============================================================================
+Universe : all persons lodged in Indian prisons (central, district, sub, women,
+           open jails) between Jan-2020 and Dec-2025, and the prisons themselves.
+Sample   : 120 prisons from 15 states (5 regions); 3,600 inmate records drawn in
+           proportion to each prison's population; release follow-up records
+           (JSON) for inmates released during the window.
+H1 : Mean depression score (PHQ-9) differs across substance-use groups.
+H2 : Prison occupancy rate is positively correlated with mean PHQ-9.
+H3 : Released inmates referred to a community service relapse less within 12 months.
+H4 : Prisons with more mental-health staff per 1000 inmates have higher
+     treatment coverage among diagnosed inmates.
+
+==============================================================================
+STAGE 1 : DATA GENERATION (3 SOURCES : 2 CSV + 1 JSON)
+==============================================================================
+prisons.csv            : (120, 10)
+inmates.csv            : (3625, 20)
+release_followup.json  : 1689 nested records
+
+==============================================================================
+STAGE 2 : EXPLORATION AND VERACITY AUDIT
+==============================================================================
+
+Inmate table dtypes:
+ int64      8
+float64    7
+str        5
+
+JSON record example (first):
+ {
+ "inmate_ref": "INM-00004",
+ "facility": "PR-043",
+ "release": {
+  "year": 2022,
+  "type": "Sentence completed"
+ },
+ "linkage": {
+  "referred": false,
+  "referred_to": null,
+  "days_to_first_contact": null
+ },
+ "outcome_12m": {
+  "relapse": true,
+  "reoffended": false,
+  "followup_visits_attended": 1
+ },
+ "updated_on": "2025-09-17"
+}
+
+Flattened JSON columns: ['inmate_ref', 'facility', 'updated_on', 'release.year', 'release.type', 'linkage.referred', 'linkage.referred_to', 'linkage.days_to_first_contact', 'outcome_12m.relapse', 'outcome_12m.reoffended', 'outcome_12m.followup_visits_attended']
+
+-- Veracity audit --
+                         missing_%  n_unique
+age                           3.23        63
+phq9                         14.21        25
+counselling_sessions_6m       5.96        12
+family_visits_pm              4.63        80
+  age outside 18-90                         : 4
+  phq9 outside 0-27                         : 2
+  custody > 480 months                      : 3
+  exact duplicate rows                      : 25
+  completed de-addiction but not enrolled   : 0
+  distinct state spellings in prisons.csv  : 21 (true states: 15)
+  duplicate inmate_ref in JSON             : 40
+
+==============================================================================
+STAGE 3 : PREPROCESSING
+==============================================================================
+After de-duplication: 3600 inmates
+
+months_in_custody  Z>3 flags: 3 | Tukey flags: 303 (fences -20.8, 50.8)
+The three 9999-type entries inflate the SD so much that Z>3 catches only them.
+Tukey fences flag ~300 long convict sentences, which are real. So only values
+above 480 months (40 years) are treated as entry errors; the rest are winsorised.
+
+PHQ-9 imputation RMSE on 15% masked known values:
+  Mean          4.302
+  Median        4.302
+  k-NN (k=7)    2.824
+  Regression    2.678
+
+Visit register: raw SD 1.389 -> bin-mean smoothed SD 1.338
+
+State names after resolution: 15 distinct (was 21)
+Follow-up records: 1689 -> 1649 after conflict resolution (latest update kept)
+Facility mismatch between CSV and JSON: 0 records
+Integrated inmate table: (3600, 31); released cohort: (1649, 37)
+
+Pearson r(PHQ-9, GAD-7)       = 0.786 (p=0.0e+00) -> strongly redundant
+Pearson r(capacity, population) = 0.956 -> replace both by occupancy_rate
+Chi-square substance x diagnosis = 2525.3, dof=25, p=0.0e+00, Cramer's V=0.375
+Chi-square gender x women-prison = 638.9, p=5.7e-141 (women's prison flag adds little)
+
+==============================================================================
+STAGE 3.7 : LEAKAGE-FREE PIPELINE (relapse within 12 months)
+==============================================================================
+Relapse rate in released cohort        : 0.298  (n=1649)
+Pipeline (fit inside folds)  ROC-AUC   : 0.723 +/- 0.023
+Preprocess-then-CV (contaminated) AUC  : 0.723
+With post-release variable (leak) AUC  : 0.956  <- looks great, is useless
+
+Largest protective / risk coefficients (log-odds):
+cat__substance_use_No use           -1.061
+bin__referred                       -0.870
+bin__deaddiction_completed          -0.614
+cat__substance_use_Tobacco only     -0.563
+num__phq9                            0.191
+cat__gender_F                        0.329
+cat__substance_use_Opioid            0.634
+cat__substance_use_Poly-substance    0.755
+
+==============================================================================
+STAGE 4 : DATA REDUCTION AND TRANSFORMATION
+==============================================================================
+PCA explained variance: [0.292 0.157 0.144 0.141 0.132 0.103 0.03 ]
+Components needed for 80% variance: 5 of 7
+                          PC1   PC2   PC3
+phq9                     0.63 -0.18  0.02
+gad7                     0.61 -0.20  0.04
+dast10                   0.38  0.47 -0.13
+age                      0.02  0.16  0.75
+months_in_custody_w      0.08 -0.12  0.62
+family_visits_smooth    -0.17  0.49  0.18
+counselling_sessions_6m  0.23  0.66 -0.10
+
+Haar: 64 -> 8 coefficients keeps 99.68% of energy, RMSE 15.0
+Haar: 64 -> 16 coefficients RMSE 8.7
+Regression model of the series: intercept=191.8, coef=[ 2.23 15.21  9.48], R^2=0.863 (64 values stored as 4)
+
+Silhouette by k: {2: 0.221, 3: 0.23, 4: 0.244, 5: 0.232, 6: 0.22} -> k = 4
+         occupancy_rate  mh_staff_per_1000  screening  sud_prev  mean_phq9  n_prisons
+cluster                                                                              
+0                  1.33               0.00       0.27      0.40       8.32         10
+1                  1.54               1.40       0.61      0.15       8.88         50
+2                  1.14               0.21       0.45      0.08       6.70         35
+3                  1.12               3.87       0.83      0.13       6.49         23
+
+10% samples, 300 repeats  | true female share 0.0481
+  SRS        : SD of estimate 0.0103
+  Stratified : SD of estimate 0.0000
+  (gender is one of the stratifying variables, so a stratified sample reproduces it exactly)
+  Opioid share SD  SRS 0.0133  vs stratified 0.0129
+
+Normalisation of months_in_custody (bulk = central 50% of rows):
+  Min-Max              bulk spread (IQR) =  0.081   max =    1.00
+  Z-score              bulk spread (IQR) =  0.816   max =    9.15
+  Robust (median/IQR)  bulk spread (IQR) =  1.000   max =   11.61
+
+Entropy cut points for PHQ-9: [ 2.5  8.5 13.5]
+  information gain  supervised=0.0275  equal-width=0.0224  clinical bands=0.0192
+             count   mean
+phq9                     
+(-inf, 2.5]    155  0.135
+(2.5, 8.5]     760  0.254
+(8.5, 13.5]    598  0.348
+(13.5, inf]    136  0.507
+
+==============================================================================
+STAGE 5 : OLAP CUBE  (Region > State > Prison type) x Gender x Year x Substance
+==============================================================================
+Base cuboid cells: 1058
+
+ROLL-UP (state -> region):
+          inmates  screening_pct  mh_prev_pct  sud_prev_pct
+region                                                    
+Central      417           57.8         22.5          16.1
+East         780           60.3         18.6          12.9
+North       1072           59.1         21.1          15.1
+South        788           64.3         19.2          13.8
+West         543           66.7         23.6          16.0
+
+DRILL-DOWN (North -> state -> prison type), first 10 rows:
+                      inmates  sud_prev_pct
+state   prison_type                       
+Delhi   District          61          14.8
+        Sub                8          12.5
+        Women              5          20.0
+Haryana Central           89           9.0
+        District          41           9.8
+        Open              11           9.1
+        Sub               33           6.1
+Punjab  Central           32          40.6
+        District          35          28.6
+        Sub                6           0.0
+
+SLICE (admission_year = 2024) by substance:
+                 inmates  mean_phq9
+substance_use                     
+Alcohol             116       9.15
+Cannabis             57       8.37
+No use              289       7.02
+Opioid               40      10.12
+Poly-substance       45      11.42
+Tobacco only        133       6.29
+
+DICE (North/East, undertrial, opioid/poly): 184 inmates, treatment coverage among diagnosed = 55.6%
+
+PIVOT (substance x gender, mean PHQ-9):
+ gender              F      M
+substance_use               
+Alcohol         12.69   8.90
+Cannabis        12.00   8.32
+No use           9.04   6.88
+Opioid          12.50  10.80
+Poly-substance  16.80  11.29
+Tobacco only     7.61   6.85
+
+==============================================================================
+STAGE 6 : CORRELATION AND HYPOTHESIS TESTS
+==============================================================================
+H1 One-way ANOVA PHQ-9 ~ substance: F=96.95, p=4.27e-96, eta^2=0.119
+   Levene test for equal variances: W=1.40, p=0.220
+   Kruskal-Wallis (non-parametric check): H=402.9, p=6.9e-85
+H2 Pearson r(occupancy, mean PHQ-9) across prisons = 0.702, p=8.49e-19
+H3 Chi-square referral x relapse = 40.34, p=2.14e-10; relapse referred=0.208, not referred=0.356
+H4 Spearman rho(staff per 1000, treatment coverage) = 0.578, p=1.11e-10
+
+Care cascade: {'All inmates': 3600, 'Screened at entry': 2214, 'Any MH / SUD condition': 744, 'On treatment': 398}
+SUD cases: 526 | enrolled in de-addiction 39.2% | completed 23.8%
+Released cohort referred to community care: 39.1%
+
+==============================================================================
+STAGE 7 : FIGURES
+==============================================================================
+
+Relapse % among released SUD cases (rows: referred, cols: completed de-addiction):
+deaddiction_completed     0     1
+referred                         
+False                  61.1  50.0
+True                   43.4  27.5
+Saved figures: ['fig1_distributions.png', 'fig2_preprocessing.png', 'fig3_reduction.png', 'fig4_correlation_anova.png', 'fig5_executive_dashboard.png']
+Done.
